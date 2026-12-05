@@ -59,11 +59,9 @@ $ErrorActionPreference = "Stop"
 $ManifestBase = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests"
 
 $AllPlatforms = @(
-    "windows_amd64", "windows_arm64",
-    "darwin_amd64", "darwin_arm64",
-    "linux_amd64", "linux_arm64",
-    "linux_amd64_musl", "linux_arm64_musl",
-    "android_arm64"
+    "windows_amd64",
+    "darwin_arm64",
+    "linux_amd64"
 )
 # Accept both '-Platforms a,b' and '-Platforms a b'; validate after splitting.
 $Platforms = @($Platforms | ForEach-Object { $_ -split "," } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
@@ -278,9 +276,9 @@ foreach ($version in $versions) {
         $entries["$($result.Platform)/$($result.File)"] = $result.Sha512
     }
     $entries.GetEnumerator() |
-        Sort-Object Name |
-        ForEach-Object { "{0}  {1}" -f $_.Value, $_.Name } |
-        Set-Content -LiteralPath $sumFile -Encoding ASCII
+    Sort-Object Name |
+    ForEach-Object { "{0}  {1}" -f $_.Value, $_.Name } |
+    Set-Content -LiteralPath $sumFile -Encoding ASCII
 }
 
 Write-Host ""

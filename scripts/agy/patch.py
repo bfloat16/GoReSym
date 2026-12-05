@@ -34,8 +34,6 @@ TARGETS = [
     {"name": "google3/third_party/jetski/cli/updater/updater.triggerUpdateShared", "kind": "updater"},
     # Disable the background command assessor / safety review.
     {"name": "google3/third_party/jetski/cortex/config/config.CommandAssessorEnabled", "returns": 1},
-    # Keep custom-agent conversations on the plain "agent" model.
-    {"name": "google3/third_party/jetski/cortex/cortex.isCustomAgentTrajectory", "returns": 1},
 ]
 GO_PROLOGUES = (b"\x49\x3b\x66\x10", b"\x4c\x8d\xa4\x24", b"\x4c\x8d\x64\x24", b"\x4c\x8b\x64\x24", b"\x49\x89\xe4")
 ARM_PROLOGUE = bytes.fromhex("90 0B 40 F9")  # ldr x16, [x28, #16]
