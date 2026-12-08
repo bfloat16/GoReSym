@@ -11,3 +11,4 @@ __pycache__/
 .idea/
 .agent/
 .agents/
+downloads/

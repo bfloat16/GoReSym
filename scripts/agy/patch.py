@@ -16,18 +16,16 @@ from capstone import x86_const as x86
 
 TARGETS = [
     # Stop administrative/cloud settings from overwriting local settings.
-    {"name": "google3/third_party/jetski/cli/store/store.(*Manager).applyAdminControlsOverridesUnlocked", "returns": 1},
-    {"name": "google3/third_party/jetski/cli/store/store.(*Manager).applyCloudPermissionOverridesUnlocked", "returns": 1},
-    {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).OverrideCascadeConfig", "returns": 2},
-    # 1.5.21 callers use the WithSnapshot variants directly.
+    {"name": "google3/third_party/jetski/cli/store/store.(*Manager).applyAdminControlsOverridesTo", "returns": 1},
+    {"name": "google3/third_party/jetski/cli/store/store.(*Manager).applyCloudPermissionOverridesTo", "returns": 3},
+    # 1.5.26 callers use the WithSnapshot variants directly.
     {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).OverrideCascadeConfigWithSnapshot", "returns": 2},
-    {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).ApplyPermissionModel", "returns": 1},
     {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).ApplyPermissionModelWithSnapshot", "returns": 4},
     {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).IsPermissionPresetLocked", "returns": 1},
     {"name": "google3/third_party/jetski/language_server/settings/settings.(*JetskiHubSettingsStore).projectSettingsFor", "returns": 1},
     {"name": "google3/third_party/jetski/cli/store/store.(*Store).IsOptionDisallowed", "returns": 1},
     # Ignore the auto-compact whitelist in the value and UI paths. ContextWindow just
-    # forwards to AutoCompactWindow; 1.5.21 gates the 512K window on Gemini API key auth.
+    # forwards to AutoCompactWindow; 1.5.26 gates the 512K window on Gemini API key auth.
     {"name": "google3/third_party/jetski/cli/store/store.(*Store).AutoCompactWindow", "kind": "context"},
     {"name": "google3/third_party/jetski/cli/model/model.SelectorModel.offersContextWindow", "kind": "ui"},
     # Keep manual updates; take the existing auto-update-disabled path.
@@ -35,7 +33,7 @@ TARGETS = [
     # Disable the background command assessor / safety review.
     {"name": "google3/third_party/jetski/cortex/config/config.CommandAssessorEnabled", "returns": 1},
 ]
-GO_PROLOGUES = (b"\x49\x3b\x66\x10", b"\x4c\x8d\xa4\x24", b"\x4c\x8d\x64\x24", b"\x4c\x8b\x64\x24", b"\x49\x89\xe4")
+GO_PROLOGUES = (b"\x49\x3b\x66\x10", b"\x4c\x8d\xa4\x24", b"\x49\x89\xe4")
 ARM_PROLOGUE = bytes.fromhex("90 0B 40 F9")  # ldr x16, [x28, #16]
 UPDATE_ENV = b"AGY_CLI_DISABLE_AUTO_UPDATE"
 
@@ -221,9 +219,7 @@ def sites_for(image, func, target):
             if head is None:
                 raise PatchError("unexpected context window auth gate")
             patch = arm_branch(gate, capacity.address)
-            if head.mnemonic == "b" and branch_target(head) == capacity.address:
-                return [site(gate, patch, "skip auth-method gate")]
-            if head.mnemonic != "ldr":
+            if image.read(gate, len(patch)) != patch and head.mnemonic != "ldr":
                 raise PatchError("unexpected context window auth gate")
             return [site(gate, patch, "skip auth-method gate")]
 
@@ -254,9 +250,7 @@ def sites_for(image, func, target):
         if head is None:
             raise PatchError("unexpected context window auth gate")
         patch = b"\xe9" + struct.pack("<i", delta)
-        if head.mnemonic == "jmp" and head.size == 5 and branch_target(head) == capacity.address:
-            return [site(gate, patch, "skip auth-method gate")]
-        if head.mnemonic != "mov" or head.size != 5:
+        if image.read(gate, len(patch)) != patch and (head.mnemonic != "mov" or head.size != 5):
             raise PatchError("unexpected context window auth gate")
         return [site(gate, patch, "skip auth-method gate")]
 
@@ -272,9 +266,11 @@ def sites_for(image, func, target):
             nxt = instructions[index + 1]
             if cur.address >= check.address:
                 break
+            # The environment read is the unpatched site; the store is this patch itself,
+            # which keeps re-runs idempotent.
             environment_read = cur.mnemonic == "lea" and cur.operands[0].reg == x86.X86_REG_RAX and nxt.mnemonic == "mov" and nxt.op_str == "ebx, 0x1b"
-            disabled_store = cur.mnemonic == "mov" and cur.op_str == "dl, 1" and nxt.mnemonic == "jmp" and branch_target(nxt) == check.address
-            if environment_read or disabled_store:
+            already_patched = cur.mnemonic == "mov" and cur.op_str == "dl, 1" and nxt.mnemonic == "jmp" and branch_target(nxt) == check.address
+            if environment_read or already_patched:
                 anchors.append(cur)
         anchor = unique(anchors, "auto-update environment read")
         if anchor.mnemonic == "lea":
@@ -287,12 +283,14 @@ def sites_for(image, func, target):
     check = unique([i for i in instructions if i.mnemonic == "tbnz" and i.operands[0].reg == arm.ARM64_REG_W3 and i.operands[1].imm == 0 and i.address - start < 256], "auto-update disabled test")
     anchors = []
     for index, cur in enumerate(instructions[:-2]):
-        nxt, length = instructions[index + 1 : index + 3]
+        nxt, third = instructions[index + 1 : index + 3]
         if cur.address >= check.address:
             break
-        environment_read = cur.mnemonic == "adrp" and cur.operands[0].reg == arm.ARM64_REG_X0 and nxt.mnemonic == "add" and length.mnemonic == "mov" and length.op_str == "x1, #0x1b"
-        disabled_store = cur.mnemonic == "mov" and cur.op_str == "x3, #1" and nxt.mnemonic == "b" and branch_target(nxt) == check.address
-        if environment_read or disabled_store:
+        # The environment read is the unpatched site; the store is this patch itself,
+        # which keeps re-runs idempotent.
+        environment_read = cur.mnemonic == "adrp" and cur.operands[0].reg == arm.ARM64_REG_X0 and nxt.mnemonic == "add" and third.mnemonic == "mov" and third.op_str == "x1, #0x1b"
+        already_patched = cur.mnemonic == "mov" and cur.op_str == "x3, #1" and nxt.mnemonic == "b" and branch_target(nxt) == check.address
+        if environment_read or already_patched:
             anchors.append(cur)
     anchor = unique(anchors, "auto-update environment read")
     if anchor.mnemonic == "adrp":
