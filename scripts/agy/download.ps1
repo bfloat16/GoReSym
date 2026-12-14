@@ -14,6 +14,13 @@ payloads are skipped on later runs, so the script can be re-run to resume
 interrupted downloads. Each finished platform gets its manifest.json; every
 version directory gets a SHA512SUMS file.
 
+aria2c is launched via Start-Process -NoNewWindow so it inherits the
+console's std handles directly. A plain '& aria2c ...' invocation would have
+its stdout routed through a PowerShell pipeline, which aria2c sees as a
+non-TTY and which also swallows the carriage-return redraws PowerShell 5.1
+buffers until a newline arrives; the net effect is that no progress is
+visible. Start-Process bypasses that and restores the in-place progress line.
+
 .PARAMETER OutDir
 Destination root. Defaults to .\downloads next to this script.
 
@@ -78,6 +85,28 @@ if ($PSVersionTable.PSVersion.Major -lt 6) {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 }
 
+# Run aria2c with the console's std handles inherited, so it sees a real TTY
+# and redraws its progress line in place. Returns the process exit code.
+function Invoke-Aria2 {
+    param([string[]]$Arguments)
+
+    # Start-Process flattens -ArgumentList into a single command line, so
+    # values containing spaces (e.g. a -OutDir under "C:\My Downloads") must
+    # be quoted explicitly.
+    $quoted = foreach ($a in $Arguments) {
+        if ($a -match '^(--[A-Za-z0-9-]+=)(.*)$') {
+            $key = $Matches[1]
+            $val = $Matches[2]
+            if ($val -match '[\s"]') { "${key}`"$($val -replace '"', '\"')`"" }
+            else { $a }
+        }
+        else { $a }
+    }
+
+    $proc = Start-Process -FilePath "aria2c" -ArgumentList $quoted -NoNewWindow -Wait -PassThru -ErrorAction Stop
+    return $proc.ExitCode
+}
+
 function Assert-Manifest {
     param($Manifest, [string]$Url)
     foreach ($field in "version", "url", "sha512") {
@@ -103,9 +132,8 @@ function Get-ManifestWithAria2 {
             "-s4"
             $Url
         )
-        # Out-Host keeps aria2c's console output out of the function's return value.
-        & aria2c @arguments | Out-Host
-        if ($LASTEXITCODE -ne 0) { throw "aria2c exited with code $LASTEXITCODE" }
+        $exit = Invoke-Aria2 $arguments
+        if ($exit -ne 0) { throw "aria2c exited with code $exit" }
         return (Get-Content -Raw -LiteralPath (Join-Path $tmpDir "manifest.json") | ConvertFrom-Json)
     }
     finally {
@@ -180,16 +208,15 @@ function Receive-Build {
             "-k1M"
             $url
         )
-        # Out-Host keeps aria2c's console output out of the function's return value.
-        & aria2c @arguments | Out-Host
+        $exit = Invoke-Aria2 $arguments
         # Trust the manifest hash over aria2c's exit code; the flaky proxy
         # sometimes reports an error after the payload is already complete.
         if ((Test-Path -LiteralPath $file) -and (Test-Sha512 $file $Manifest.sha512)) {
             Write-Host "verified: $Platform/$name" -ForegroundColor Green
             return $file
         }
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warning "aria2c exited with code $LASTEXITCODE for $Platform/$name"
+        if ($exit -ne 0) {
+            Write-Warning "aria2c exited with code $exit for $Platform/$name"
         }
         else {
             Write-Warning "checksum mismatch for $Platform/$name"
