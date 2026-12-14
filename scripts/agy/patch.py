@@ -25,7 +25,7 @@ TARGETS = [
     {"name": "google3/third_party/jetski/language_server/settings/settings.(*JetskiHubSettingsStore).projectSettingsFor", "returns": 1},
     {"name": "google3/third_party/jetski/cli/store/store.(*Store).IsOptionDisallowed", "returns": 1},
     # Ignore the auto-compact whitelist in the value and UI paths. ContextWindow just
-    # forwards to AutoCompactWindow; 1.5.26 gates the 512K window on Gemini API key auth.
+    # forwards to AutoCompactWindow; 1.5.30 gates the 512K window on Gemini API key auth.
     {"name": "google3/third_party/jetski/cli/store/store.(*Store).AutoCompactWindow", "kind": "context"},
     {"name": "google3/third_party/jetski/cli/model/model.SelectorModel.offersContextWindow", "kind": "ui"},
     # Keep manual updates; take the existing auto-update-disabled path.
@@ -216,7 +216,7 @@ def sites_for(image, func, target):
                 raise PatchError("unexpected context window capacity check")
             gate = branch_target(guard)
             head = by_address.get(gate)
-            if head is None:
+            if head is None or not gate < auth.address < capacity.address:
                 raise PatchError("unexpected context window auth gate")
             patch = arm_branch(gate, capacity.address)
             if image.read(gate, len(patch)) != patch and head.mnemonic != "ldr":
@@ -247,11 +247,15 @@ def sites_for(image, func, target):
         if not -(1 << 31) <= delta < (1 << 31):
             raise PatchError("context window jump is out of range")
         head = by_address.get(gate)
-        if head is None:
+        if head is None or not gate < auth.address < capacity.address:
             raise PatchError("unexpected context window auth gate")
         patch = b"\xe9" + struct.pack("<i", delta)
-        if image.read(gate, len(patch)) != patch and (head.mnemonic != "mov" or head.size != 5):
-            raise PatchError("unexpected context window auth gate")
+        if image.read(gate, len(patch)) != patch:
+            # The auth block starts by reloading the receiver from a stack slot.
+            # 1.5.30 widened that slot from disp8 to disp32, so the opening mov is
+            # longer; check the operand shape instead of the instruction length.
+            if head.mnemonic != "mov" or len(head.operands) != 2 or head.operands[0].type != x86.X86_OP_REG or head.operands[1].type != x86.X86_OP_MEM or head.operands[1].mem.base != x86.X86_REG_RSP:
+                raise PatchError("unexpected context window auth gate")
         return [site(gate, patch, "skip auth-method gate")]
 
     # Skip the environment read and set the existing disabled boolean to true.
