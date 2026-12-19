@@ -1,3 +1,5 @@
+"""Patch Antigravity CLI 1.6.1, the current supported release."""
+
 import argparse
 import io
 import json
@@ -16,18 +18,17 @@ from capstone import x86_const as x86
 
 TARGETS = [
     # Stop administrative/cloud settings from overwriting local settings.
-    {"name": "google3/third_party/jetski/cli/store/store.(*Manager).applyAdminControlsOverridesTo", "returns": 1},
-    {"name": "google3/third_party/jetski/cli/store/store.(*Manager).applyCloudPermissionOverridesTo", "returns": 3},
-    # 1.5.26 callers use the WithSnapshot variants directly.
-    {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).OverrideCascadeConfigWithSnapshot", "returns": 2},
-    {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).ApplyPermissionModelWithSnapshot", "returns": 4},
+    {"name": "google3/third_party/jetski/cli/store/store.(*Manager).applyAdminControlsOverridesTo", "returns": 0},  # void
+    {"name": "google3/third_party/jetski/cli/store/store.(*Manager).applyCloudPermissionOverridesTo", "returns": 3},  # string, bool
+    # CLI plugins and the language server call the WithSnapshot variants directly.
+    {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).OverrideCascadeConfigWithSnapshot", "returns": 2},  # error
+    {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).ApplyPermissionModelWithSnapshot", "returns": 4},  # slice, bool
     {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).IsPermissionPresetLocked", "returns": 1},
     {"name": "google3/third_party/jetski/language_server/settings/settings.(*JetskiHubSettingsStore).projectSettingsFor", "returns": 1},
     {"name": "google3/third_party/jetski/cli/store/store.(*Store).IsOptionDisallowed", "returns": 1},
-    # Ignore the auto-compact whitelist in the value and UI paths. ContextWindow just
-    # forwards to AutoCompactWindow; 1.5.30 gates the 512K window on Gemini API key auth.
+    # 1.6.1 has no model whitelist or offersContextWindow UI gate. ContextWindow
+    # and the model picker use AutoCompactWindow, which still checks API key auth.
     {"name": "google3/third_party/jetski/cli/store/store.(*Store).AutoCompactWindow", "kind": "context"},
-    {"name": "google3/third_party/jetski/cli/model/model.SelectorModel.offersContextWindow", "kind": "ui"},
     # Keep manual updates; take the existing auto-update-disabled path.
     {"name": "google3/third_party/jetski/cli/updater/updater.triggerUpdateShared", "kind": "updater"},
     # Disable the background command assessor / safety review.
@@ -164,7 +165,7 @@ def sites_for(image, func, target):
 
     if "returns" in target:
         returns = target["returns"]
-        if not 1 <= returns <= 4:
+        if not 0 <= returns <= 4:
             raise PatchError(f"unsupported return count: {returns}")
         if arm64:
             patch = b"".join(bytes.fromhex(f"E{register} 03 1F AA") for register in range(returns))
@@ -175,88 +176,105 @@ def sites_for(image, func, target):
             valid = code.startswith(ARM_PROLOGUE) if arm64 else any(code.startswith(p) for p in GO_PROLOGUES)
             if not valid:
                 raise PatchError(f"unexpected Go prologue at {start:#x}")
-        return [site(start, patch, "return zero")]
-
-    if target["kind"] == "ui":
-        # offersContextWindow gates the model picker's context-window slider.
-        # Returning true unconditionally offers the slider for every model.
-        if arm64:
-            patch = bytes.fromhex("20 00 80 52 C0 03 5F D6")  # mov w0, #1; ret
-        else:
-            patch = bytes.fromhex("B0 01 C3")  # mov al, 1; ret
-        if not code.startswith(patch):
-            valid = code.startswith(ARM_PROLOGUE) if arm64 else any(code.startswith(p) for p in GO_PROLOGUES)
-            if not valid:
-                raise PatchError(f"unexpected Go prologue at {start:#x}")
-        return [site(start, patch, "always offer context window")]
+        return [site(start, patch, "return zero" if returns else "return without overrides")]
 
     if target["kind"] == "context":
-        # The whitelist index check and the auth check converge on the same block.
-        # Jump from that block straight to the model-capacity check, skipping the
-        # AuthMethod() == "gemini_api_key" comparison.
+        # Preserve model validity, explicit overrides and the 512K capacity test.
+        # Only the empty-override path jumps past AuthMethod() == "gemini_api_key".
         if arm64:
-            guard = unique(
-                [
-                    cur
-                    for prev, cur in pairwise(instructions)
-                    if prev.mnemonic == "mov" and prev.op_str == "x0, #-1" and cur.mnemonic == "tbnz" and cur.operands[0].reg == arm.ARM64_REG_X0 and cur.operands[1].imm == 63
-                ],
-                "context window guard",
-            )
             auth = unique(
-                [cur for cur in instructions if cur.mnemonic == "mov" and cur.operands[1].type == arm.ARM64_OP_IMM and cur.operands[1].imm == 0x6567],
+                [cur for cur in instructions if cur.mnemonic == "mov" and cur.op_str == "x6, #0x6567"],
                 "auth method comparison",
             )
             index = instructions.index(auth)
-            capacity = next((cur for cur in instructions[index + 1 :] if cur.mnemonic == "ldrsw"), None)
-            if capacity is None:
-                raise PatchError("unexpected context window capacity check")
-            following = instructions[instructions.index(capacity) + 1]
-            if following.mnemonic != "cmp" or following.operands[0].type != arm.ARM64_OP_REG or following.operands[1].type != arm.ARM64_OP_IMM or following.operands[1].imm != 0:
-                raise PatchError("unexpected context window capacity check")
-            gate = branch_target(guard)
-            head = by_address.get(gate)
-            if head is None or not gate < auth.address < capacity.address:
-                raise PatchError("unexpected context window auth gate")
-            patch = arm_branch(gate, capacity.address)
-            if image.read(gate, len(patch)) != patch and head.mnemonic != "ldr":
-                raise PatchError("unexpected context window auth gate")
-            return [site(gate, patch, "skip auth-method gate")]
+            comparison = [
+                ("cmp", "x5, #0xe"),
+                ("b.ne", None),
+                ("ldr", "x5, [x4]"),
+                ("mov", "x6, #0x6567"),
+                ("movk", "x6, #0x696d, lsl #16"),
+                ("movk", "x6, #0x696e, lsl #32"),
+                ("movk", "x6, #0x615f, lsl #48"),
+                ("cmp", "x5, x6"),
+                ("b.ne", None),
+                ("ldr", "w5, [x4, #8]"),
+                ("mov", "x6, #0x6970"),
+                ("movk", "x6, #0x6b5f, lsl #16"),
+                ("cmp", "w5, w6"),
+                ("b.ne", None),
+                ("ldrh", "w4, [x4, #0xc]"),
+                ("mov", "x5, #0x7965"),
+                ("cmp", "w4, w5"),
+                ("b.ne", None),
+            ]
+            comparison_start = index - 3
+            capacity_index = index + 15
+            guards = [cur for cur in instructions[:comparison_start] if cur.mnemonic == "cbnz" and cur.operands[0].reg == arm.ARM64_REG_X1]
+            guard = unique(guards, "explicit context override guard")
+            gate = guard.address + guard.size
+            reload_mnemonic, reload_operands = "ldr", "x4, [sp, #0x58]"
+            capacity_operands, test_mnemonic, test_operands = "x4, [sp, #0x34]", "cmp", "w4, #0"
+        else:
+            auth = unique(
+                [cur for cur in instructions if cur.mnemonic == "movabs" and cur.op_str == "rdx, 0x615f696e696d6567"],
+                "auth method comparison",
+            )
+            index = instructions.index(auth)
+            comparison = [
+                ("cmp", "rdx, 0xe"),
+                ("jne", None),
+                ("movabs", "rdx, 0x615f696e696d6567"),
+                ("cmp", "qword ptr [rsi], rdx"),
+                ("jne", None),
+                ("cmp", "dword ptr [rsi + 8], 0x6b5f6970"),
+                ("jne", None),
+                ("cmp", "word ptr [rsi + 0xc], 0x7965"),
+                ("jne", None),
+            ]
+            comparison_start = index - 2
+            capacity_index = index + 7
+            guards = [cur for prev, cur in pairwise(instructions[:comparison_start]) if prev.mnemonic == "test" and prev.op_str == "rbx, rbx" and cur.mnemonic == "jne"]
+            guard = unique(guards, "explicit context override guard")
+            gate = guard.address + guard.size
+            reload_mnemonic, reload_operands = "mov", "rdx, qword ptr [rsp + 0x48]"
+            capacity_operands, test_mnemonic, test_operands = "edx, dword ptr [rsp + 0x24]", "test", "edx, edx"
 
-        guard = unique(
-            [cur for prev, cur in pairwise(instructions) if prev.mnemonic == "test" and prev.op_str == "rax, rax" and cur.mnemonic == "jl" and cur.size == 2],
-            "context window guard",
-        )
-        auth = unique(
-            [
-                cur
-                for cur in instructions
-                if cur.mnemonic == "movabs" and cur.operands[1].type == x86.X86_OP_IMM and cur.operands[1].imm == 0x615F696E696D6567  # "gemini_a"
-            ],
-            "auth method comparison",
-        )
-        index = instructions.index(auth)
-        capacity = next((cur for cur in instructions[index + 1 :] if cur.mnemonic not in ("nop", "cmp", "jne")), None)
-        if capacity is None or capacity.mnemonic != "mov" or capacity.operands[0].type != x86.X86_OP_REG or capacity.operands[1].type != x86.X86_OP_MEM:
+        if comparison_start < 0 or capacity_index + 2 >= len(instructions):
+            raise PatchError("unexpected context window auth comparison")
+        failure = None
+        for cur, (mnemonic, operands) in zip(instructions[comparison_start:capacity_index], comparison, strict=True):
+            if cur.mnemonic != mnemonic or operands is not None and cur.op_str != operands:
+                raise PatchError("unexpected context window auth comparison")
+            if operands is None:
+                destination = branch_target(cur)
+                if failure is not None and destination != failure:
+                    raise PatchError("context window auth branches disagree")
+                failure = destination
+
+        capacity, following, positive = instructions[capacity_index : capacity_index + 3]
+        if (
+            capacity.mnemonic != ("ldrsw" if arm64 else "mov")
+            or capacity.op_str != capacity_operands
+            or following.mnemonic != test_mnemonic
+            or following.op_str != test_operands
+            or positive.mnemonic != ("b.gt" if arm64 else "jg")
+        ):
             raise PatchError("unexpected context window capacity check")
-        following = instructions[instructions.index(capacity) + 1]
-        if following.mnemonic != "test" or following.operands[0].type != x86.X86_OP_REG or following.operands[0].reg != capacity.operands[0].reg:
-            raise PatchError("unexpected context window capacity check")
-        gate = branch_target(guard)
-        delta = capacity.address - (gate + 5)
-        if not -(1 << 31) <= delta < (1 << 31):
-            raise PatchError("context window jump is out of range")
+        # The capacity reload must use the effectiveModelTokens result saved before
+        # AutoCompactOverride. Skipping its initialization would read stale data.
+        saved = ("str", "w0, [sp, #0x34]") if arm64 else ("mov", "dword ptr [rsp + 0x24], eax")
+        if not any((cur.mnemonic, cur.op_str) == saved for cur in instructions if cur.address < guard.address):
+            raise PatchError("missing saved model capacity")
+        if not gate < instructions[comparison_start].address < capacity.address < failure < branch_target(guard) < end:
+            raise PatchError("unexpected context window control flow")
         head = by_address.get(gate)
-        if head is None or not gate < auth.address < capacity.address:
+        patch = arm_branch(gate, capacity.address) if arm64 else b"\xe9" + struct.pack("<i", capacity.address - (gate + 5))
+        if image.read(gate, len(patch)) != patch and (head is None or head.mnemonic != reload_mnemonic or head.op_str != reload_operands or head.size != len(patch)):
             raise PatchError("unexpected context window auth gate")
-        patch = b"\xe9" + struct.pack("<i", delta)
-        if image.read(gate, len(patch)) != patch:
-            # The auth block starts by reloading the receiver from a stack slot.
-            # 1.5.30 widened that slot from disp8 to disp32, so the opening mov is
-            # longer; check the operand shape instead of the instruction length.
-            if head.mnemonic != "mov" or len(head.operands) != 2 or head.operands[0].type != x86.X86_OP_REG or head.operands[1].type != x86.X86_OP_MEM or head.operands[1].mem.base != x86.X86_REG_RSP:
-                raise PatchError("unexpected context window auth gate")
         return [site(gate, patch, "skip auth-method gate")]
+
+    if target["kind"] != "updater":
+        raise PatchError(f"unsupported patch kind: {target['kind']}")
 
     # Skip the environment read and set the existing disabled boolean to true.
     # The manual-update path skips this site and retains its original behavior.
