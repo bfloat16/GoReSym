@@ -1,4 +1,4 @@
-"""Patch Antigravity CLI 1.6.1, the current supported release."""
+"""Patch Antigravity CLI 1.6.4, the only supported release."""
 
 import argparse
 import io
@@ -16,9 +16,18 @@ from capstone import CS_ARCH_ARM64, CS_ARCH_X86, CS_MODE_64, CS_MODE_ARM, Cs
 from capstone import arm64_const as arm
 from capstone import x86_const as x86
 
+VERSION = "1.6.4"
+
 TARGETS = [
     # Stop administrative/cloud settings from overwriting local settings.
-    {"name": "google3/third_party/jetski/cli/store/store.(*Manager).applyAdminControlsOverridesTo", "returns": 0},  # void
+    # 1.6.4 split the old applyAdminControlsOverridesTo: the tool permission,
+    # sandbox mode and non-workspace access overrides moved into this function,
+    # which clampCloudAndAdminOverridesToUnlocked calls on every settings write.
+    # The "admin-control" provenance reset that used to live here now runs in
+    # applyCloudAndAdminOverridesUnlocked and writeCliSettingsWithModel. It only
+    # clears fields that are already tagged as admin-derived, so values the user
+    # set locally keep their own provenance and are left alone.
+    {"name": "google3/third_party/jetski/cli/store/store.(*Manager).clampAdminControlsOverridesToUnlocked", "returns": 0},  # void
     {"name": "google3/third_party/jetski/cli/store/store.(*Manager).applyCloudPermissionOverridesTo", "returns": 3},  # string, bool
     # CLI plugins and the language server call the WithSnapshot variants directly.
     {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).OverrideCascadeConfigWithSnapshot", "returns": 2},  # error
@@ -26,7 +35,7 @@ TARGETS = [
     {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).IsPermissionPresetLocked", "returns": 1},
     {"name": "google3/third_party/jetski/language_server/settings/settings.(*JetskiHubSettingsStore).projectSettingsFor", "returns": 1},
     {"name": "google3/third_party/jetski/cli/store/store.(*Store).IsOptionDisallowed", "returns": 1},
-    # 1.6.1 has no model whitelist or offersContextWindow UI gate. ContextWindow
+    # 1.6.4 has no model whitelist or offersContextWindow UI gate. ContextWindow
     # and the model picker use AutoCompactWindow, which still checks API key auth.
     {"name": "google3/third_party/jetski/cli/store/store.(*Store).AutoCompactWindow", "kind": "context"},
     # Keep manual updates; take the existing auto-update-disabled path.
@@ -280,7 +289,7 @@ def sites_for(image, func, target):
     # The manual-update path skips this site and retains its original behavior.
     if not arm64:
         check = unique(
-            [i for j, i in enumerate(instructions[:-1]) if i.mnemonic == "test" and i.address - start < 256 and i.op_str == "dl, dl" and instructions[j + 1].mnemonic == "jne"],
+            [i for j, i in enumerate(instructions[:-1]) if i.mnemonic == "test" and i.address - start < 256 and i.op_str == "cl, cl" and instructions[j + 1].mnemonic == "jne"],
             "auto-update disabled test",
         )
         anchors = []
@@ -291,7 +300,7 @@ def sites_for(image, func, target):
             # The environment read is the unpatched site; the store is this patch itself,
             # which keeps re-runs idempotent.
             environment_read = cur.mnemonic == "lea" and cur.operands[0].reg == x86.X86_REG_RAX and nxt.mnemonic == "mov" and nxt.op_str == "ebx, 0x1b"
-            already_patched = cur.mnemonic == "mov" and cur.op_str == "dl, 1" and nxt.mnemonic == "jmp" and branch_target(nxt) == check.address
+            already_patched = cur.mnemonic == "mov" and cur.op_str == "cl, 1" and nxt.mnemonic == "jmp" and branch_target(nxt) == check.address
             if environment_read or already_patched:
                 anchors.append(cur)
         anchor = unique(anchors, "auto-update environment read")
@@ -299,10 +308,12 @@ def sites_for(image, func, target):
             env_va = anchor.address + anchor.size + anchor.operands[1].mem.disp
             if image.read(env_va, len(UPDATE_ENV), executable=False) != UPDATE_ENV:
                 raise PatchError("unexpected auto-update environment variable")
-        patch = b"\xb2\x01\xe9" + struct.pack("<i", check.address - (anchor.address + 7))
+        # 1.6.4 reads the variable through env.IsOnOrDefault and keeps the result
+        # in cl, so the forced value has to land in cl as well.
+        patch = b"\xb1\x01\xe9" + struct.pack("<i", check.address - (anchor.address + 7))
         return [site(anchor.address, patch, "disable automatic update")]
 
-    check = unique([i for i in instructions if i.mnemonic == "tbnz" and i.operands[0].reg == arm.ARM64_REG_W3 and i.operands[1].imm == 0 and i.address - start < 256], "auto-update disabled test")
+    check = unique([i for i in instructions if i.mnemonic == "tbnz" and i.operands[0].reg == arm.ARM64_REG_W1 and i.operands[1].imm == 0 and i.address - start < 256], "auto-update disabled test")
     anchors = []
     for index, cur in enumerate(instructions[:-2]):
         nxt, third = instructions[index + 1 : index + 3]
@@ -311,7 +322,7 @@ def sites_for(image, func, target):
         # The environment read is the unpatched site; the store is this patch itself,
         # which keeps re-runs idempotent.
         environment_read = cur.mnemonic == "adrp" and cur.operands[0].reg == arm.ARM64_REG_X0 and nxt.mnemonic == "add" and third.mnemonic == "mov" and third.op_str == "x1, #0x1b"
-        already_patched = cur.mnemonic == "mov" and cur.op_str == "x3, #1" and nxt.mnemonic == "b" and branch_target(nxt) == check.address
+        already_patched = cur.mnemonic == "mov" and cur.op_str == "x1, #1" and nxt.mnemonic == "b" and branch_target(nxt) == check.address
         if environment_read or already_patched:
             anchors.append(cur)
     anchor = unique(anchors, "auto-update environment read")
@@ -320,7 +331,8 @@ def sites_for(image, func, target):
         env_va = anchor.operands[1].imm + nxt.operands[2].imm
         if image.read(env_va, len(UPDATE_ENV), executable=False) != UPDATE_ENV:
             raise PatchError("unexpected auto-update environment variable")
-    patch = struct.pack("<I", 0xD2800023) + arm_branch(anchor.address + 4, check.address)
+    # mov x1, #1 then branch to the disabled test, which reads w1.
+    patch = struct.pack("<I", 0xD2800021) + arm_branch(anchor.address + 4, check.address)
     return [site(anchor.address, patch, "disable automatic update")]
 
 
@@ -371,6 +383,10 @@ def main(argv=None):
     try:
         metadata, symbols = load_symbols(args.json_path)
         image = BinaryImage(args.binary_path.read_bytes())
+        # Every release renumbers the affected functions, so refuse anything that
+        # is not the build this file was validated against.
+        if VERSION.encode() + b"\n" not in image.data:
+            raise PatchError(f"unsupported Antigravity CLI build: this patch only supports {VERSION}")
         if metadata.get("Arch") not in (None, "", image.arch) or metadata.get("OS") not in (None, "", image.platform):
             raise PatchError("GoReSym JSON platform does not match the binary")
         plan = plan_patches(image, symbols)
