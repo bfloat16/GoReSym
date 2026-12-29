@@ -1,4 +1,4 @@
-"""Patch Antigravity CLI 1.6.4, the only supported release."""
+"""Patch Antigravity CLI 1.6.5, the only supported release."""
 
 import argparse
 import io
@@ -16,13 +16,14 @@ from capstone import CS_ARCH_ARM64, CS_ARCH_X86, CS_MODE_64, CS_MODE_ARM, Cs
 from capstone import arm64_const as arm
 from capstone import x86_const as x86
 
-VERSION = "1.6.4"
+VERSION = "1.6.5"
 
 TARGETS = [
     # Stop administrative/cloud settings from overwriting local settings.
-    # 1.6.4 split the old applyAdminControlsOverridesTo: the tool permission,
-    # sandbox mode and non-workspace access overrides moved into this function,
-    # which clampCloudAndAdminOverridesToUnlocked calls on every settings write.
+    # 1.6.4 split the old applyAdminControlsOverridesTo and 1.6.5 keeps that
+    # layout: the tool permission, sandbox mode and non-workspace access
+    # overrides live in this function, which clampCloudAndAdminOverridesToUnlocked
+    # calls on every settings write.
     # The "admin-control" provenance reset that used to live here now runs in
     # applyCloudAndAdminOverridesUnlocked and writeCliSettingsWithModel. It only
     # clears fields that are already tagged as admin-derived, so values the user
@@ -33,9 +34,20 @@ TARGETS = [
     {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).OverrideCascadeConfigWithSnapshot", "returns": 2},  # error
     {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).ApplyPermissionModelWithSnapshot", "returns": 4},  # slice, bool
     {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).IsPermissionPresetLocked", "returns": 1},
+    # 1.6.5 moved the preset-lock decision out of IsPermissionPresetLocked into
+    # org-policy helpers, so that patch alone no longer unlocks the preset.
+    # RulesOutTurbo (LoadPluginTrustedCLIs) and RulesOutTurboWithSnapshot
+    # (applyAdminControlsAndSettings, only live since 1.6.5) report that admin
+    # rules out turbo, and AllowsAutoPermissionPreset (maybeEnrollNewUserInAutoMode)
+    # refuses auto mode while the preset is locked. 1.6.4 reached all three
+    # through IsPermissionPresetLocked. PresetLockWithSnapshot has no other
+    # live caller, so it goes away with RulesOutTurbo.
+    {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).RulesOutTurbo", "returns": 1},
+    {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).RulesOutTurboWithSnapshot", "returns": 1},
+    {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).AllowsAutoPermissionPreset", "returns": 1, "value": 1},  # allow auto mode
     {"name": "google3/third_party/jetski/language_server/settings/settings.(*JetskiHubSettingsStore).projectSettingsFor", "returns": 1},
     {"name": "google3/third_party/jetski/cli/store/store.(*Store).IsOptionDisallowed", "returns": 1},
-    # 1.6.4 has no model whitelist or offersContextWindow UI gate. ContextWindow
+    # 1.6.5 has no model whitelist or offersContextWindow UI gate. ContextWindow
     # and the model picker use AutoCompactWindow, which still checks API key auth.
     {"name": "google3/third_party/jetski/cli/store/store.(*Store).AutoCompactWindow", "kind": "context"},
     # Keep manual updates; take the existing auto-update-disabled path.
@@ -43,7 +55,8 @@ TARGETS = [
     # Disable the background command assessor / safety review.
     {"name": "google3/third_party/jetski/cortex/config/config.CommandAssessorEnabled", "returns": 1},
 ]
-GO_PROLOGUES = (b"\x49\x3b\x66\x10", b"\x4c\x8d\xa4\x24", b"\x49\x89\xe4")
+# cmp rsp, [r14+0x10] / lea r12, [rsp+disp32] / lea r12, [rsp+disp8] / mov r12, rsp
+GO_PROLOGUES = (b"\x49\x3b\x66\x10", b"\x4c\x8d\xa4\x24", b"\x4c\x8d\x64\x24", b"\x49\x89\xe4")
 ARM_PROLOGUE = bytes.fromhex("90 0B 40 F9")  # ldr x16, [x28, #16]
 UPDATE_ENV = b"AGY_CLI_DISABLE_AUTO_UPDATE"
 
@@ -174,18 +187,32 @@ def sites_for(image, func, target):
 
     if "returns" in target:
         returns = target["returns"]
+        value = target.get("value", 0)
         if not 0 <= returns <= 4:
             raise PatchError(f"unsupported return count: {returns}")
+        if not 0 <= value <= 0xFFFF:
+            raise PatchError(f"unsupported return value: {value}")
+        if value and not returns:
+            raise PatchError("a return value needs at least one return register")
         if arm64:
-            patch = b"".join(bytes.fromhex(f"E{register} 03 1F AA") for register in range(returns))
+            # mov x0, #value (movz) or mov xN, xzr for every other return register.
+            patch = b"".join(
+                struct.pack("<I", 0xD2800000 | (value << 5)) if register == 0 and value else bytes.fromhex(f"E{register} 03 1F AA")
+                for register in range(returns)
+            )
             patch += bytes.fromhex("C0 03 5F D6")
         else:
-            patch = b"".join(bytes.fromhex(f"31 {register}") for register in ("C0", "DB", "C9", "FF")[:returns]) + b"\xc3"
+            # mov eax, value or xor rN, rN for every other return register.
+            patch = b"".join(
+                b"\xb8" + struct.pack("<I", value) if register == 0 and value else bytes.fromhex(f"31 {code}")
+                for register, code in enumerate(("C0", "DB", "C9", "FF")[:returns])
+            ) + b"\xc3"
         if not code.startswith(patch):
             valid = code.startswith(ARM_PROLOGUE) if arm64 else any(code.startswith(p) for p in GO_PROLOGUES)
             if not valid:
                 raise PatchError(f"unexpected Go prologue at {start:#x}")
-        return [site(start, patch, "return zero" if returns else "return without overrides")]
+        label = "return without overrides" if not returns else f"return {value}" if value else "return zero"
+        return [site(start, patch, label)]
 
     if target["kind"] == "context":
         # Preserve model validity, explicit overrides and the 512K capacity test.
@@ -308,7 +335,7 @@ def sites_for(image, func, target):
             env_va = anchor.address + anchor.size + anchor.operands[1].mem.disp
             if image.read(env_va, len(UPDATE_ENV), executable=False) != UPDATE_ENV:
                 raise PatchError("unexpected auto-update environment variable")
-        # 1.6.4 reads the variable through env.IsOnOrDefault and keeps the result
+        # 1.6.5 reads the variable through env.IsOnOrDefault and keeps the result
         # in cl, so the forced value has to land in cl as well.
         patch = b"\xb1\x01\xe9" + struct.pack("<i", check.address - (anchor.address + 7))
         return [site(anchor.address, patch, "disable automatic update")]
